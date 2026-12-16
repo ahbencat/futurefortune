@@ -23,8 +23,10 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = "datas"
 OUTPUT = "ssq_all_data.json"
 
-# 500.com datachart 接口
+# 500.com datachart 接口（全量用）
 URL = "https://datachart.500.com/ssq/history/newinc/history.php"
+# 500.com 单期 XML（增量用，约 2KB；未开奖返回 RedResult/BlueResult 为空的骨架）
+SINGLE_URL = "https://www.500.com/static/info/kaijiang/xml/ssq/{issue_5}.xml"
 
 HEADERS = {
     "User-Agent": (
@@ -68,6 +70,71 @@ def fetch_html(start_issue: str, end_issue: str, retries: int = 3) -> str:
             print(f"  抓取失败: {e}，重试 {attempt + 1}/{retries}")
             time.sleep(2 * attempt)
     raise RuntimeError(f"failed to fetch: {start_issue}-{end_issue}")
+
+
+def fetch_single(issue_5: str, retries: int = 3) -> str:
+    """抓取单期 XML，请求失败抛 RuntimeError（区别于返回空号码的未开奖骨架）"""
+    url = SINGLE_URL.format(issue_5=issue_5)
+    for attempt in range(retries):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=15)
+            resp.raise_for_status()
+            resp.encoding = "utf-8"
+            return resp.text
+        except Exception as e:
+            print(f"  单期 {issue_5} 抓取失败: {e}，重试 {attempt + 1}/{retries}")
+            time.sleep(1 + attempt)
+    raise RuntimeError(f"failed to fetch ssq {issue_5}")
+
+
+def parse_single(xml_text: str):
+    """解析单期 XML，未开奖（红球或蓝球为空）返回 None"""
+    red = re.search(r'<RedResult>([^<]*)</RedResult>', xml_text)
+    blue = re.search(r'<BlueResult>([^<]*)</BlueResult>', xml_text)
+    time_m = re.search(r'<ResultTime>([^<]*)</ResultTime>', xml_text)
+    pno = re.search(r'<PeriodicalNO>([^<]*)</PeriodicalNO>', xml_text)
+    if not red or not blue or not red.group(1).strip() or not blue.group(1).strip():
+        return None
+    if not time_m or not pno:
+        return None
+    front = [n.strip().zfill(2) for n in red.group(1).split(",")]
+    if len(front) != 6:
+        return None
+    expect = pno.group(1).strip()
+    return {
+        "date": time_m.group(1).split(" ")[0],
+        "issue_no": f"20{expect}" if len(expect) == 5 else expect,
+        "front": front,
+        "back": [blue.group(1).strip().zfill(2)],
+    }
+
+
+def next_issue_5(issue_7: str) -> str:
+    """下一个期号的 5 位形式（YYNNN）：YYYY + 3 位流水，跨年重置为 YY001"""
+    year, seq = int(issue_7[:4]), int(issue_7[4:])
+    if seq >= 999:
+        return f"{(year + 1) % 100:02d}001"
+    return f"{year % 100:02d}{seq + 1:03d}"
+
+
+def fetch_incremental_single(last_issue_7: str, max_steps: int = 30) -> list:
+    """
+    增量抓取：从 last_issue 的下一个期号起逐期请求单期 XML，
+    直到遇到未开奖的空骨架或达到 max_steps 上限。
+    """
+    collected = []
+    issue_5 = next_issue_5(last_issue_7)
+    for _ in range(max_steps):
+        record = parse_single(fetch_single(issue_5))
+        if record is None:
+            print(f"  单期 {issue_5} 未开奖，停止（新增 {len(collected)} 期）")
+            break
+        collected.append(record)
+        print(f"  单期 {record['issue_no']} 已开奖")
+        issue_5 = next_issue_5(record["issue_no"])
+    else:
+        print(f"  警告: 达到单次增量上限 {max_steps} 期，剩余请再次运行或全量抓取")
+    return collected
 
 
 def parse_rows(html: str) -> list:
@@ -166,18 +233,14 @@ def main():
     # 增量模式：只抓最近几期
     if args.update and existing_data:
         latest_issue = existing_data[-1]["issue_no"]  # 7位 YYYYNNN
-        # 转为5位 YYNNN 格式给 API
-        latest_5 = latest_issue[2:]  # 去掉前两位年份
-        start_5 = f"{int(latest_5) - 1:05d}"
-        start_issue = start_5
-        print(f"  增量抓取: {start_issue} -> {end_issue}")
+        print(f"  增量抓取（单期接口）: 自 {latest_issue} 之后起")
+        fresh = fetch_incremental_single(latest_issue)
     else:
         start_issue = args.start
         print(f"  全量抓取: {start_issue} -> {end_issue}")
-
-    html = fetch_html(start_issue, end_issue)
-    fresh = parse_rows(html)
-    print(f"  解析到 {len(fresh)} 条")
+        html = fetch_html(start_issue, end_issue)
+        fresh = parse_rows(html)
+        print(f"  解析到 {len(fresh)} 条")
 
     all_data, added = merge_data(existing_data, fresh)
     if existing_data:
