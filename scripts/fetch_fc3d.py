@@ -23,7 +23,9 @@ DATA_DIR = "datas"
 OUTPUT = "fc3d_all_data.json"
 
 # 500.com 福彩3D 开奖 XML 接口
+# 全量：list.xml（整包约 1MB）；增量：单期 <期号>.xml（约 1.6KB），已开奖返回 <Result>，未开奖为空骨架
 URL = "https://www.500.com/static/info/kaijiang/xml/sd/list.xml"
+SINGLE_URL = "https://www.500.com/static/info/kaijiang/xml/sd/{issue}.xml"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -59,6 +61,65 @@ def fetch_xml(retries: int = 3) -> str:
             print(f"  抓取失败: {e}，重试 {attempt + 1}/{retries}")
             time.sleep(2 * attempt)
     raise RuntimeError("failed to fetch fc3d xml")
+
+
+def fetch_single(issue: str, retries: int = 3) -> str:
+    """抓取单期 XML，请求失败抛 RuntimeError（区别于返回空 Result 的未开奖骨架）"""
+    url = SINGLE_URL.format(issue=issue)
+    for attempt in range(retries):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=15)
+            resp.raise_for_status()
+            resp.encoding = "utf-8"
+            return resp.text
+        except Exception as e:
+            print(f"  单期 {issue} 抓取失败: {e}，重试 {attempt + 1}/{retries}")
+            time.sleep(1 + attempt)
+    raise RuntimeError(f"failed to fetch fc3d {issue}")
+
+
+def parse_single(xml_text: str):
+    """解析单期 XML，未开奖（Result 为空）返回 None"""
+    result = re.search(r'<Result>([^<]*)</Result>', xml_text)
+    time_m = re.search(r'<ResultTime>([^<]*)</ResultTime>', xml_text)
+    pno = re.search(r'<PeriodicalNO>([^<]*)</PeriodicalNO>', xml_text)
+    if not result or not result.group(1).strip():
+        return None
+    if not time_m or not pno:
+        return None
+    return {
+        "date": time_m.group(1).split(" ")[0],
+        "issue_no": pno.group(1).strip(),
+        "numbers": [n.strip() for n in result.group(1).split(",")],
+    }
+
+
+def next_issue(issue: str) -> str:
+    """下一个期号：YYYY + 3 位流水，跨年重置为 YYYY001"""
+    year, seq = int(issue[:4]), int(issue[4:])
+    if seq >= 999:
+        return f"{year + 1}001"
+    return f"{year}{seq + 1:03d}"
+
+
+def fetch_incremental_single(last_issue: str, max_steps: int = 30) -> list:
+    """
+    增量抓取：从 last_issue 的下一个期号起逐期请求单期 XML，
+    直到遇到未开奖的空骨架或达到 max_steps 上限。
+    """
+    collected = []
+    issue = next_issue(last_issue)
+    for _ in range(max_steps):
+        record = parse_single(fetch_single(issue))
+        if record is None:
+            print(f"  单期 {issue} 未开奖，停止（新增 {len(collected)} 期）")
+            break
+        collected.append(record)
+        print(f"  单期 {record['issue_no']} 已开奖")
+        issue = next_issue(issue)
+    else:
+        print(f"  警告: 达到单次增量上限 {max_steps} 期，剩余请再次运行或全量抓取")
+    return collected
 
 
 def parse_xml(xml_text: str) -> list:
@@ -114,9 +175,12 @@ def main():
     if existing_data:
         print(f"已有数据: {len(existing_data)} 条")
 
-    xml_text = fetch_xml()
-    fresh = parse_xml(xml_text)
-    print(f"  解析到 {len(fresh)} 条")
+    if args.update and existing_data:
+        fresh = fetch_incremental_single(existing_data[-1]["issue_no"])
+    else:
+        xml_text = fetch_xml()
+        fresh = parse_xml(xml_text)
+        print(f"  解析到 {len(fresh)} 条")
 
     all_data, added = merge_data(existing_data, fresh)
     if existing_data:
