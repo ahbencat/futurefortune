@@ -64,12 +64,16 @@ def fetch_xml(retries: int = 3) -> str:
     raise RuntimeError("failed to fetch kl8 xml")
 
 
-def fetch_single(issue: str, retries: int = 3) -> str:
-    """抓取单期 XML，请求失败抛 RuntimeError（区别于返回空 Result 的未开奖骨架）"""
+def fetch_single(issue: str, retries: int = 3) -> str | None:
+    """抓取单期 XML。HTTP 404 视为该期尚未开奖，返回 None；
+    其他请求失败重试后抛 RuntimeError（区别于「未开奖」）。"""
     url = SINGLE_URL.format(issue=issue)
     for attempt in range(retries):
         try:
             resp = requests.get(url, headers=HEADERS, timeout=15)
+            if resp.status_code == 404:
+                print(f"  单期 {issue} 404（尚未开奖）")
+                return None
             resp.raise_for_status()
             resp.encoding = "utf-8"
             return resp.text
@@ -112,7 +116,11 @@ def fetch_incremental_single(last_issue: str, max_steps: int = 30) -> list:
     collected = []
     issue = next_issue(last_issue)
     for _ in range(max_steps):
-        record = parse_single(fetch_single(issue))
+        xml_text = fetch_single(issue)
+        if xml_text is None:
+            print(f"  单期 {issue} 未开奖，停止（新增 {len(collected)} 期）")
+            break
+        record = parse_single(xml_text)
         if record is None:
             print(f"  单期 {issue} 未开奖，停止（新增 {len(collected)} 期）")
             break

@@ -24,27 +24,42 @@ jobs:
         run: pip install requests
 
       - name: 爬取排列五数据
+        continue-on-error: true
+        id: fetch_p5
         run: python scripts/fetch_lottery.py --type p5 --update
 
       - name: 派生排列三数据
+        continue-on-error: true
         run: python scripts/derive_p3.py
 
       - name: 爬取大乐透数据
+        continue-on-error: true
+        id: fetch_dlt
         run: python scripts/fetch_dlt.py --update
 
       - name: 爬取7星彩数据
+        continue-on-error: true
+        id: fetch_qxc
         run: python scripts/fetch_lottery.py --type qxc --update
 
       - name: 爬取双色球数据
+        continue-on-error: true
+        id: fetch_ssq
         run: python scripts/fetch_ssq.py --update
 
       - name: 爬取福彩3D数据
+        continue-on-error: true
+        id: fetch_fc3d
         run: python scripts/fetch_fc3d.py --update
 
       - name: 爬取七乐彩数据
+        continue-on-error: true
+        id: fetch_qlc
         run: python scripts/fetch_qlc.py --update
 
       - name: 爬取快乐8数据
+        continue-on-error: true
+        id: fetch_kl8
         run: python scripts/fetch_kl8.py --update
 
       - name: 更新 data.js
@@ -218,3 +233,16 @@ jobs:
             README.md
           git diff --staged --quiet || git commit -m "更新彩票数据 $(date +%Y-%m-%d)"
           git push
+
+      - name: 检查抓取结果
+        if: failure() || steps.fetch_p5.outcome == 'failure' || steps.fetch_dlt.outcome == 'failure' || steps.fetch_qxc.outcome == 'failure' || steps.fetch_ssq.outcome == 'failure' || steps.fetch_fc3d.outcome == 'failure' || steps.fetch_qlc.outcome == 'failure' || steps.fetch_kl8.outcome == 'failure'
+        run: |
+          echo "::error::部分彩种抓取失败（其余数据已照常更新并提交），请查看上方失败步骤的日志"
+          echo "  排列五  : ${{ steps.fetch_p5.outcome }}"
+          echo "  大乐透  : ${{ steps.fetch_dlt.outcome }}"
+          echo "  7星彩   : ${{ steps.fetch_qxc.outcome }}"
+          echo "  双色球  : ${{ steps.fetch_ssq.outcome }}"
+          echo "  福彩3D  : ${{ steps.fetch_fc3d.outcome }}"
+          echo "  七乐彩  : ${{ steps.fetch_qlc.outcome }}"
+          echo "  快乐8   : ${{ steps.fetch_kl8.outcome }}"
+          exit 1
